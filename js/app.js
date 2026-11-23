@@ -3724,6 +3724,7 @@ var global = typeof window !== 'undefined' ? window : this;
       };
     }
 
+    let __kanjiQuizRecoverySaveTimer_ = null;
     function saveKanjiQuizRecoveryDraft() {
       try {
         const user = JSON.parse(localStorage.getItem('app_kid_user') || 'null');
@@ -3738,6 +3739,19 @@ var global = typeof window !== 'undefined' ? window : this;
         localStorage.setItem(LS_KANJI_QUIZ_RECOVERY_DRAFT, JSON.stringify(draft));
         renderKanjiResumePanel();
       } catch (_) {}
+    }
+    /** スタイラス描画中の頻発保存を間引く（クラッシュ復帰用） */
+    function scheduleKanjiQuizRecoveryDraftSave_() {
+      if (__kanjiQuizRecoverySaveTimer_) return;
+      __kanjiQuizRecoverySaveTimer_ = setTimeout(function () {
+        __kanjiQuizRecoverySaveTimer_ = null;
+        try { saveKanjiQuizRecoveryDraft(); } catch (_e) {}
+      }, 450);
+    }
+    function persistKanjiQuizProgressOnLeave_() {
+      // 先に未清算ポイントを確定し、その後の下書きには残さない（再開時の二重加点防止）
+      try { flushKanjiQuizPendingScoresBestEffort_(); } catch (_e2) {}
+      try { saveKanjiQuizRecoveryDraft(); } catch (_e1) {}
     }
 
     function clearKanjiQuizRecoveryDraft() {
@@ -5656,7 +5670,7 @@ var global = typeof window !== 'undefined' ? window : this;
         }
         return;
       }
-      const KP_EMBED_VER = opts.embedVer || "15";
+      const KP_EMBED_VER = opts.embedVer || "16";
       const KP_SRC_BASE = String(opts.src || "assets/kp-practice.html").split("?")[0];
       const onReady =
         typeof opts.onReady === "function"
@@ -8976,14 +8990,66 @@ var global = typeof window !== 'undefined' ? window : this;
       return Math.max(4, Math.min(18, bw));
     }
     function kanjiQuizFillBetween(ctx, start, end, width) {
+      if (!start || !end) return;
       const dist = Math.hypot(end.x - start.x, end.y - start.y);
-      const steps = Math.max(1, Math.ceil(dist * 2.5));
+      // スタイラス高頻度でも円スタンプを爆発させない（旧: dist*2.5 で数百回/移動）
+      const steps = Math.max(1, Math.min(18, Math.ceil(dist / 1.8)));
       for (let i = 0; i <= steps; i++) {
         const t = i / steps;
         ctx.beginPath();
         ctx.arc(start.x + (end.x - start.x) * t, start.y + (end.y - start.y) * t, width / 2, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
+    /** 描画用に点列を間引く（採点前の保持点数もこれで抑える） */
+    function kanjiQuizThinStrokePoints_(points, minDist, maxPts) {
+      if (!Array.isArray(points) || points.length <= 2) return points ? points.slice() : [];
+      const md = Math.max(0.8, Number(minDist) || 1.8);
+      const md2 = md * md;
+      const out = [{ x: points[0].x, y: points[0].y }];
+      for (let i = 1; i < points.length - 1; i++) {
+        const prev = out[out.length - 1];
+        const p = points[i];
+        const dx = p.x - prev.x;
+        const dy = p.y - prev.y;
+        if (dx * dx + dy * dy >= md2) out.push({ x: p.x, y: p.y });
+      }
+      const last = points[points.length - 1];
+      const prev = out[out.length - 1];
+      if (!prev || prev.x !== last.x || prev.y !== last.y) out.push({ x: last.x, y: last.y });
+      const cap = Math.max(24, Number(maxPts) || 220);
+      if (out.length <= cap) return out;
+      const step = (out.length - 1) / (cap - 1);
+      const capped = [];
+      for (let i = 0; i < cap; i++) {
+        const src = out[Math.min(out.length - 1, Math.round(i * step))];
+        capped.push({ x: src.x, y: src.y });
+      }
+      return capped;
+    }
+    /** ライブ描画：直前セグメントだけ足す（毎回全クリア再描画しない） */
+    function kanjiQuizStrokeLiveSegment_(from, to) {
+      const canvas = document.getElementById("kanji-quiz-write-canvas");
+      if (!canvas || !canvas.getContext || !from || !to) return;
+      const dpr = window.devicePixelRatio || 1;
+      var ctx;
+      try {
+        ctx = canvas.getContext("2d", { alpha: true });
+      } catch (_e) {
+        ctx = canvas.getContext("2d");
+      }
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const w = kanjiQuizEffectiveBaseWidth();
+      // line の方が安価でスタイラス耐性が高い。筆圧演出は stroke end の再描画で付与
+      ctx.strokeStyle = "#333";
+      ctx.lineWidth = w;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
     }
     function kanjiQuizRenderStrokeWithEffect(ctx, points, type, color) {
       const P = getKanjiQuizStrokeParams();
@@ -9045,7 +9111,7 @@ var global = typeof window !== 'undefined' ? window : this;
         return el.style.display !== "none";
       }
     }
-    function kanjiQuizRedrawParentCanvas(livePts) {
+    function kanjiQuizRedrawParentCanvas(livePts, opts) {
       const canvas = document.getElementById("kanji-quiz-write-canvas");
       if (!canvas || !canvas.getContext) return;
       const L = kanjiQuizWriteLogicalSize;
@@ -9070,12 +9136,15 @@ var global = typeof window !== 'undefined' ? window : this;
       }
       kanjiQuizParentStrokes.forEach(function (s) {
         if (!s.points || !s.points.length) return;
-        kanjiQuizRenderStrokeWithEffect(ctx, s.points, s.type, "#333");
+        // 描画時も点を間引き、長時間セッションの再描画コストを抑える
+        const pts = s.points.length > 160 ? kanjiQuizThinStrokePoints_(s.points, 1.6, 160) : s.points;
+        kanjiQuizRenderStrokeWithEffect(ctx, pts, s.type, "#333");
       });
       if (livePts && livePts.length) {
         kanjiQuizDrawLiveStrokeSegments(ctx, livePts);
       }
-      kanjiQuizWebKitCanvasPaintNudge_(canvas);
+      // offsetWidth 強制はスタイラス毎フレームで落とすので、明示時のみ
+      if (opts && opts.nudge) kanjiQuizWebKitCanvasPaintNudge_(canvas);
     }
     function kanjiQuizSetupWriteCanvas() {
       const canvas = document.getElementById("kanji-quiz-write-canvas");
@@ -9112,35 +9181,50 @@ var global = typeof window !== 'undefined' ? window : this;
           markKanjiQuizTouchDrawActivity(700);
           kanjiQuizCurrentStrokePoints = [];
           kanjiQuizCurrentStrokePoints.push({ x: px, y: py });
-          kanjiQuizRedrawParentCanvas(kanjiQuizCurrentStrokePoints);
+          // 点だけ。全再描画はしない（完了画＋ガイドは既に載っている）
+          kanjiQuizStrokeLiveSegment_({ x: px, y: py }, { x: px, y: py });
         }
         function moveStrokeAt(clientX, clientY) {
           if (!kanjiQuizIsDrawing) return;
           const r = canvas.getBoundingClientRect();
           const px = (clientX - r.left) * (kanjiQuizWriteLogicalSize / Math.max(1, r.width));
           const py = (clientY - r.top) * (kanjiQuizWriteLogicalSize / Math.max(1, r.height));
-          kanjiQuizCurrentStrokePoints.push({ x: px, y: py });
+          const last = kanjiQuizCurrentStrokePoints[kanjiQuizCurrentStrokePoints.length - 1];
+          if (last) {
+            const dx = px - last.x;
+            const dy = py - last.y;
+            // 近すぎる点は捨てる（iPad Stylus 120〜240Hz 対策）
+            if (dx * dx + dy * dy < 2.56) return;
+          }
+          // 1画あたりの点数上限（メモリ・採点負荷）
+          if (kanjiQuizCurrentStrokePoints.length >= 500) return;
+          const from = last || { x: px, y: py };
+          const to = { x: px, y: py };
+          kanjiQuizCurrentStrokePoints.push(to);
           const now = Date.now();
           if (now - __kanjiQuizTouchLockLastBump >= 260) {
             __kanjiQuizTouchLockLastBump = now;
             markKanjiQuizTouchDrawActivity(700);
           }
-          kanjiQuizRedrawParentCanvas(kanjiQuizCurrentStrokePoints);
+          kanjiQuizStrokeLiveSegment_(from, to);
         }
         function endStroke() {
           if (!kanjiQuizIsDrawing) return;
           kanjiQuizIsDrawing = false;
           markKanjiQuizTouchDrawActivity(420);
-          const pts = kanjiQuizCurrentStrokePoints.map(function (p) {
+          const rawPts = kanjiQuizCurrentStrokePoints.map(function (p) {
             return { x: p.x, y: p.y };
           });
+          const pts = kanjiQuizThinStrokePoints_(rawPts, 1.6, 220);
           if (pts.length) {
             const typ = kanjiQuizClassifyStroke(pts, kanjiQuizStrokeStartTime);
             kanjiQuizParentStrokes.push({ type: typ, points: pts });
             kanjiQuizMaybeRealtimeStrokeOrderJudge_();
           }
           kanjiQuizCurrentStrokePoints = [];
-          kanjiQuizRedrawParentCanvas();
+          // 筆画完了時だけ本番レンダリング（とめ・はね等）
+          kanjiQuizRedrawParentCanvas(null, { nudge: true });
+          try { scheduleKanjiQuizRecoveryDraftSave_(); } catch (_eSave) {}
         }
         canvas.addEventListener("pointerdown", function (e) {
           if (!canStartKanjiQuizDraw()) return;
@@ -14148,6 +14232,8 @@ var global = typeof window !== 'undefined' ? window : this;
       if (!Array.isArray(kanjiQuizSession.pendingScoreItems)) kanjiQuizSession.pendingScoreItems = [];
       kanjiQuizSession.pendingScoreItems.push(pendingItem);
       kanjiQuizSession.totalEarned += provisionalEarned;
+      // 採点直後に復帰データを書く（次問に進む前に落ちてもポイント・進捗を残す）
+      try { saveKanjiQuizRecoveryDraft(); } catch (_eDraft) {}
       kanjiQuizSession.logs.push({
         kanji: q.kanji,
         jukugoWord: q.jukugoWord || "",
@@ -17067,12 +17153,15 @@ var global = typeof window !== 'undefined' ? window : this;
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'hidden') {
         syncAllStopwatchesToServer(true);
-        try { flushKanjiQuizPendingScoresBestEffort_(); } catch (_eFlushV) {}
+        try { persistKanjiQuizProgressOnLeave_(); } catch (_eFlushV) {}
       }
     });
     window.addEventListener('pagehide', function () {
       syncAllStopwatchesToServer(true);
-      try { flushKanjiQuizPendingScoresBestEffort_(); } catch (_eFlushP) {}
+      try { persistKanjiQuizProgressOnLeave_(); } catch (_eFlushP) {}
+    });
+    window.addEventListener('freeze', function () {
+      try { persistKanjiQuizProgressOnLeave_(); } catch (_eFreeze) {}
     });
 
     document.addEventListener('keydown', (e) => {

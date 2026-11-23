@@ -624,11 +624,33 @@
   }
 
   function fillBetween(context, start, end, width) {
-    const dist = Math.hypot(end.x - start.x, end.y - start.y); 
-    const steps = Math.max(1, Math.ceil(dist * 2.5)); 
+    const dist = Math.hypot(end.x - start.x, end.y - start.y);
+    // スタイラス高頻度でも円スタンプを爆発させない
+    const steps = Math.max(1, Math.min(18, Math.ceil(dist / 1.8)));
     for (let i = 0; i <= steps; i++) {
       const t = i / steps; context.beginPath(); context.arc(start.x + (end.x - start.x) * t, start.y + (end.y - start.y) * t, width / 2, 0, Math.PI * 2); context.fill();
     }
+  }
+
+  function thinStrokePoints_(points, minDist, maxPts) {
+    if (!Array.isArray(points) || points.length <= 2) return points ? points.slice() : [];
+    const md2 = Math.max(0.8, minDist || 1.8) ** 2;
+    const out = [{ x: points[0].x, y: points[0].y }];
+    for (let i = 1; i < points.length - 1; i++) {
+      const prev = out[out.length - 1], p = points[i];
+      const dx = p.x - prev.x, dy = p.y - prev.y;
+      if (dx * dx + dy * dy >= md2) out.push({ x: p.x, y: p.y });
+    }
+    const last = points[points.length - 1], prev = out[out.length - 1];
+    if (!prev || prev.x !== last.x || prev.y !== last.y) out.push({ x: last.x, y: last.y });
+    const cap = Math.max(24, maxPts || 220);
+    if (out.length <= cap) return out;
+    const step = (out.length - 1) / (cap - 1), capped = [];
+    for (let i = 0; i < cap; i++) {
+      const src = out[Math.min(out.length - 1, Math.round(i * step))];
+      capped.push({ x: src.x, y: src.y });
+    }
+    return capped;
   }
 
   // ==========================================
@@ -646,34 +668,51 @@
     canvas.setPointerCapture(e.pointerId);
     isDrawingMain = true; currentPointsMain = []; mainLastPos = getMainXY(e); mainLastTime = Date.now();
     currentPointsMain.push({x: mainLastPos.x, y: mainLastPos.y});
-    ctx.fillStyle = (mode === 'trace' ? '#e53935' : '#333');
+    const col = (mode === 'trace' ? '#e53935' : '#333');
+    ctx.strokeStyle = col; ctx.fillStyle = col;
+    ctx.lineWidth = STROKE_PARAMS.baseWidth; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     ctx.beginPath(); ctx.arc(mainLastPos.x, mainLastPos.y, STROKE_PARAMS.baseWidth / 2, 0, Math.PI * 2); ctx.fill();
   });
 
   canvas.addEventListener('pointermove', e => {
     if (!isDrawingMain) return;
     const pos = getMainXY(e);
-    ctx.fillStyle = (mode === 'trace' ? '#e53935' : '#333');
-    fillBetween(ctx, mainLastPos, pos, STROKE_PARAMS.baseWidth); 
+    if (mainLastPos) {
+      const dx = pos.x - mainLastPos.x, dy = pos.y - mainLastPos.y;
+      if (dx * dx + dy * dy < 2.56) return;
+    }
+    if (currentPointsMain.length >= 500) return;
+    const col = (mode === 'trace' ? '#e53935' : '#333');
+    // ライブは line のみ（毎移動の全再描画・大量円スタンプを避ける）
+    ctx.strokeStyle = col;
+    ctx.lineWidth = STROKE_PARAMS.baseWidth;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(mainLastPos.x, mainLastPos.y);
+    ctx.lineTo(pos.x, pos.y);
+    ctx.stroke();
     currentPointsMain.push({x: pos.x, y: pos.y}); mainLastPos = pos;
   });
 
   canvas.addEventListener('pointerup', e => {
     if (!isDrawingMain) return;
     isDrawingMain = false;
-    if (currentPointsMain.length < 3) { 
-      userStrokes.push({ type: 'tome', points: [...currentPointsMain] }); redrawAllUserStrokes(); return; 
+    const thinned = thinStrokePoints_(currentPointsMain, 1.6, 220);
+    if (thinned.length < 3) { 
+      userStrokes.push({ type: 'tome', points: thinned }); redrawAllUserStrokes(); return; 
     }
 
-    const n = currentPointsMain.length, pStart = currentPointsMain[Math.max(0, n - 6)], pEnd = currentPointsMain[n - 1];
+    const n = thinned.length, pStart = thinned[Math.max(0, n - 6)], pEnd = thinned[n - 1];
     const velocity = Math.hypot(pEnd.x - pStart.x, pEnd.y - pStart.y) / ((Date.now() - mainLastTime) || 1) * 10;
     const dy = pEnd.y - pStart.y;
-    const pMid = currentPointsMain[Math.floor(n * 0.5)], pPre = currentPointsMain[Math.floor(n * 0.85)];
-    const angleMain = Math.atan2(pPre.y - pMid.y, pPre.x - pMid.x), angleTip = Math.atan2(pEnd.y - pPre.y, pEnd.x - pPre.x);
+    const pMid = thinned[Math.floor(n * 0.5)], pPre = thinned[Math.floor(n * 0.85)];
+    const angleMain = Math.atan2(pMid && pPre ? pPre.y - pMid.y : 0, pMid && pPre ? pPre.x - pMid.x : 0);
+    const angleTip = Math.atan2(pEnd.y - pPre.y, pEnd.x - pPre.x);
     let angleDiff = Math.abs(angleTip - angleMain); if (angleDiff > Math.PI) angleDiff = 2 * Math.PI - angleDiff;
 
-    const type = detectStrokeType(currentPointsMain, true, { velocity, dy, angleDiff });
-    userStrokes.push({ type, points: [...currentPointsMain] });
+    const type = detectStrokeType(thinned, true, { velocity, dy, angleDiff });
+    userStrokes.push({ type, points: thinned });
     redrawAllUserStrokes();
   });
 
