@@ -1073,7 +1073,7 @@ function haptic(ms=15){
   function makeSansuQ_(spec, L) {
     const lv = Math.max(1, Math.min(10, Math.round(Number(L) || 1)));
     const kind = (spec && spec.sansuKind) || lv;
-    const built = makeSansuByKind_(kind);
+    const built = pickSansuBuilt_(kind, lv);
     if (!built) return null;
     const uiKind = built.sourceKind || kind;
     return {
@@ -1087,6 +1087,7 @@ function haptic(ms=15){
       answer: built.answer,
       validAnswers: [normalizeSansuAnswer_(built.answer)],
       lang: "ja",
+      askKey: "s:" + built.prompt,
       sansuAllowRemainder: !!built.allowRemainder,
       sansuNeedMemo: !!(built.needMemo || (uiKind >= 7 && uiKind <= 9)),
       sansuKind: uiKind,
@@ -1226,7 +1227,9 @@ function haptic(ms=15){
     }
     // その難易度付近を優先（単調にかんたんばかりにならない）
     const near = unlocked.filter(function (e) { return e.diff >= Math.max(1, lv - 2); });
-    const pool = near.length ? near : unlocked;
+    const pool0 = near.length ? near : unlocked;
+    const pool = pool0.filter(function (e) { return specHasRemaining_(e, lv); });
+    if (!pool.length) return null;
     return pool[ri(pool.length)];
   }
 
@@ -1270,6 +1273,308 @@ function haptic(ms=15){
     return baseTime * globalMul * towerMul;
   }
 
+  /* ---------- 難易度ごとの出題回数（塔ごと・学習者ごと） ----------
+   * 0 は上限なし。初期値は 1,1,2,2,3,3,4,4,0,0（Lv1〜10）。
+   * 同じ問題（単語・表現・算数の式）が上限に達すると、その難易度では出さない。
+   * その難易度で出る問題がすべて上限に達すると、難易度チップを選べなくする。
+   * 練習モードでは数えず、制限もしない。
+   */
+  const DEFAULT_ASK_LIMITS = [1, 1, 2, 2, 3, 3, 4, 4, 0, 0];
+  const SANSU_BUILT_CACHE_ = {};
+  let askCountCache_ = null;
+  let askCountCacheKey_ = "";
+
+  function normalizeAskLimits_(raw) {
+    const out = DEFAULT_ASK_LIMITS.slice();
+    const src = Array.isArray(raw) ? raw : null;
+    for (let i = 0; i < 10; i++) {
+      if (!src || src[i] == null || src[i] === "") continue;
+      const n = Math.round(Number(src[i]));
+      if (!isFinite(n)) continue;
+      out[i] = n <= 0 ? 0 : Math.min(99, n);
+    }
+    return out;
+  }
+  function askLimitSummary_(tower) {
+    return normalizeAskLimits_(tower && tower.askLimits).map(function (n) {
+      return n > 0 ? String(n) : "∞";
+    }).join("/");
+  }
+  function readAskLimitsFromForm_() {
+    const out = [];
+    for (let i = 1; i <= 10; i++) {
+      const el = document.getElementById("tower-edit-asklim-" + i);
+      if (!el) return normalizeAskLimits_(null);
+      const raw = String(el.value == null ? "" : el.value).trim();
+      if (raw === "") { out.push(0); continue; }
+      const n = Math.round(Number(raw));
+      out.push(!isFinite(n) || n <= 0 ? 0 : Math.min(99, n));
+    }
+    return out;
+  }
+  function fillAskLimitForm_(limits) {
+    const lim = normalizeAskLimits_(limits);
+    for (let i = 1; i <= 10; i++) {
+      const el = document.getElementById("tower-edit-asklim-" + i);
+      if (el) el.value = String(lim[i - 1]);
+    }
+  }
+  function askLimitTower_() {
+    const id = (S && S.towerId) ? String(S.towerId) : ((currentTower && currentTower.id) || "");
+    if (id) {
+      const t = TOWERS.find(function (x) { return x.id === id; });
+      if (t) return t;
+    }
+    return currentTower;
+  }
+  function askLimitForLevel_(lv, tower) {
+    const lim = normalizeAskLimits_((tower || askLimitTower_()) && (tower || askLimitTower_()).askLimits);
+    const L = Math.max(1, Math.min(10, Math.round(Number(lv) || 1)));
+    return lim[L - 1];
+  }
+  function askCountStorageKey_() {
+    const tid = (S && S.towerId) ? String(S.towerId) : ((currentTower && currentTower.id) || "default");
+    return "tango-meikyu-askcnt-" + getDungeonUserId_() + "-" + tid;
+  }
+  function loadAskCounts_() {
+    const key = askCountStorageKey_();
+    if (askCountCache_ && askCountCacheKey_ === key) return askCountCache_;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key) || "{}");
+      askCountCache_ = parsed && typeof parsed === "object" ? parsed : {};
+    } catch (_e) {
+      askCountCache_ = {};
+    }
+    askCountCacheKey_ = key;
+    return askCountCache_;
+  }
+  function saveAskCounts_(all) {
+    askCountCache_ = all || {};
+    askCountCacheKey_ = askCountStorageKey_();
+    try { localStorage.setItem(askCountCacheKey_, JSON.stringify(askCountCache_)); } catch (_e) {}
+  }
+  function askCountBag_(lv) {
+    const all = loadAskCounts_();
+    const bag = all[String(Math.max(1, Math.min(10, Math.round(Number(lv) || 1))))];
+    return bag && typeof bag === "object" ? bag : {};
+  }
+  function askCountOf_(lv, key) {
+    if (!key) return 0;
+    return Number(askCountBag_(lv)[key]) || 0;
+  }
+  function vocabAskKey_(row) {
+    const en = String(row && row.英単語 || "").trim().toLowerCase();
+    const ja = String(row && row.日本語 || "").trim();
+    if (!en && !ja) return "";
+    return "v:" + en + "|" + ja;
+  }
+  function exprAskKey_(row) {
+    const en = String(row && row.英文 || "").trim().toLowerCase();
+    const ja = String(row && row.日本語 || "").trim();
+    if (!en && !ja) return "";
+    return "e:" + (en || ja);
+  }
+  function askCapApplies_() {
+    return !(S && S.practice);
+  }
+  function rowsUnderAskCap_(rows, lv, keyFn) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) return [];
+    const limit = askLimitForLevel_(lv);
+    if (!askCapApplies_() || !(limit > 0)) return list.slice();
+    return list.filter(function (row) {
+      const key = keyFn(row);
+      if (!key) return true;
+      return askCountOf_(lv, key) < limit;
+    });
+  }
+  function exprCandidatesRaw_(spec) {
+    let pool = getActiveExprPool();
+    if (!spec) return pool;
+    if (spec.format === "qtext_to_en" || spec.format === "qaudio_to_en") {
+      pool = pool.filter(function (x) { return String(x.疑問文 || "").trim(); });
+    }
+    if (spec.ansType === "initial_typing" || spec.ansType === "initial_voice") {
+      pool = pool.filter(function (x) { return String(x.イニシャル || "").trim(); });
+    }
+    if (spec.ansType === "sheet_fill_typing" || spec.ansType === "sheet_fill_voice") {
+      pool = pool.filter(function (x) {
+        return String(x.穴埋め１ || "").trim() || String(x.穴埋め２ || "").trim();
+      });
+    }
+    return pool;
+  }
+  function exprCandidatesForSpec_(spec, lv) {
+    return rowsUnderAskCap_(exprCandidatesRaw_(spec), lv, exprAskKey_);
+  }
+  function specHasRemaining_(spec, lv) {
+    if (!spec || !dungeonCatalogAvailable_(spec)) return false;
+    if (!askCapApplies_() || !(askLimitForLevel_(lv) > 0)) return true;
+    if (spec.modeKind === "vocab") {
+      return rowsUnderAskCap_(getActiveVocabPool(spec.vocabUnit), lv, vocabAskKey_).length > 0;
+    }
+    return exprCandidatesForSpec_(spec, lv).length > 0;
+  }
+  function listSansuBuilt_(kind) {
+    const k = Math.max(1, Math.min(10, Math.round(Number(kind) || 1)));
+    // 3桁筆算と複合は組み合わせが多いので一覧化しない（同じ式の再出題だけ止める）
+    if (k >= 9) return null;
+    if (SANSU_BUILT_CACHE_[k]) return SANSU_BUILT_CACHE_[k];
+    const out = [];
+    function pushKuku(lo, hi) {
+      for (let a = lo; a <= hi; a++) {
+        for (let b = 1; b <= 9; b++) {
+          out.push({ prompt: a + " × " + b + " ＝ ?", answer: String(a * b), needMemo: false, allowRemainder: false });
+        }
+      }
+    }
+    function pushDivExact(lo, hi) {
+      for (let d = lo; d <= hi; d++) {
+        for (let q = 1; q <= 9; q++) {
+          out.push({ prompt: (d * q) + " ÷ " + d + " ＝ ?", answer: String(q), needMemo: false, allowRemainder: false });
+        }
+      }
+    }
+    function pushDivRem(lo, hi) {
+      for (let d = lo; d <= hi; d++) {
+        for (let q = 1; q <= 9; q++) {
+          for (let rem = 1; rem < d; rem++) {
+            out.push({
+              prompt: (d * q + rem) + " ÷ " + d + " ＝ ?（あまりも答えてね）",
+              answer: formatSansuRemainderAnswer_(q, rem),
+              needMemo: false,
+              allowRemainder: true
+            });
+          }
+        }
+      }
+    }
+    function digitOverflow_(a, b, isAdd) {
+      let aa = a;
+      let bb = b;
+      while (aa > 0 || bb > 0) {
+        if (isAdd) {
+          if ((aa % 10) + (bb % 10) >= 10) return true;
+        } else if ((aa % 10) < (bb % 10)) {
+          return true;
+        }
+        aa = Math.floor(aa / 10);
+        bb = Math.floor(bb / 10);
+      }
+      return false;
+    }
+    function pushAddSub(digits, mode) {
+      const min = digits === 3 ? 100 : 10;
+      const max = digits === 3 ? 999 : 99;
+      for (let a = min; a <= max; a++) {
+        for (let b = min; b <= max; b++) {
+          if (b > a) continue;
+          const subOverflow = digitOverflow_(a, b, false);
+          const addOverflow = digitOverflow_(a, b, true);
+          if (mode === "none") {
+            if (!addOverflow) {
+              out.push({ prompt: a + " ＋ " + b + " ＝ ?", answer: String(a + b), needMemo: true, allowRemainder: false, hissan: { a: a, b: b, op: "+" } });
+            }
+            if (!subOverflow) {
+              out.push({ prompt: a + " − " + b + " ＝ ?", answer: String(a - b), needMemo: true, allowRemainder: false, hissan: { a: a, b: b, op: "-" } });
+            }
+          } else if (mode === "must") {
+            if (addOverflow) {
+              out.push({ prompt: a + " ＋ " + b + " ＝ ?", answer: String(a + b), needMemo: true, allowRemainder: false, hissan: { a: a, b: b, op: "+" } });
+            }
+            if (subOverflow) {
+              out.push({ prompt: a + " − " + b + " ＝ ?", answer: String(a - b), needMemo: true, allowRemainder: false, hissan: { a: a, b: b, op: "-" } });
+            }
+          }
+        }
+      }
+    }
+    if (k === 1) pushKuku(2, 5);
+    else if (k === 2) pushKuku(6, 9);
+    else if (k === 3) pushDivExact(2, 5);
+    else if (k === 4) pushDivExact(6, 9);
+    else if (k === 5) pushDivRem(2, 5);
+    else if (k === 6) pushDivRem(6, 9);
+    else if (k === 7) pushAddSub(2, "none");
+    else if (k === 8) pushAddSub(2, "must");
+    SANSU_BUILT_CACHE_[k] = out;
+    return out;
+  }
+  function pickSansuBuilt_(kind, lv) {
+    const limit = askLimitForLevel_(lv);
+    const finite = listSansuBuilt_(kind);
+    if (finite && askCapApplies_() && limit > 0) {
+      const fresh = finite.filter(function (b) { return askCountOf_(lv, "s:" + b.prompt) < limit; });
+      if (!fresh.length) return null;
+      return fresh[ri(fresh.length)];
+    }
+    for (let i = 0; i < 40; i++) {
+      const built = makeSansuByKind_(kind);
+      if (!built) continue;
+      if (!askCapApplies_() || !(limit > 0) || askCountOf_(lv, "s:" + built.prompt) < limit) return built;
+    }
+    return null;
+  }
+  function catalogContentKeys_(lv) {
+    const keys = Object.create(null);
+    DUNGEON_EN_CATALOG.forEach(function (spec) {
+      if (spec.diff > lv || !dungeonCatalogAvailable_(spec)) return;
+      if (spec.modeKind === "vocab") {
+        getActiveVocabPool(spec.vocabUnit).forEach(function (row) {
+          const key = vocabAskKey_(row);
+          if (key) keys[key] = true;
+        });
+      } else {
+        exprCandidatesRaw_(spec).forEach(function (row) {
+          const key = exprAskKey_(row);
+          if (key) keys[key] = true;
+        });
+      }
+    });
+    return Object.keys(keys);
+  }
+  function fixedContentKeys_(lv, spec) {
+    if (!spec) return [];
+    if (spec.format === "sansu" || isSansuTower_()) {
+      const built = listSansuBuilt_(spec.sansuKind || lv);
+      if (!built) return null;
+      return built.map(function (b) { return "s:" + b.prompt; });
+    }
+    const rows = spec.modeKind === "expr" ? exprCandidatesRaw_(spec) : getActiveVocabPool(spec.vocabUnit);
+    const keyFn = spec.modeKind === "expr" ? exprAskKey_ : vocabAskKey_;
+    const keys = [];
+    rows.forEach(function (row) {
+      const key = keyFn(row);
+      if (key) keys.push(key);
+    });
+    return keys;
+  }
+  function isDiffAskExhausted_(lv) {
+    const L = Math.max(1, Math.min(10, Math.round(Number(lv) || 1)));
+    if (!askCapApplies_()) return false;
+    const limit = askLimitForLevel_(L);
+    if (!(limit > 0)) return false;
+    const fixed = getPresetLevelSpec_(L);
+    const keys = fixed ? fixedContentKeys_(L, fixed) : catalogContentKeys_(L);
+    if (!keys || !keys.length) return false;
+    return keys.every(function (key) { return askCountOf_(L, key) >= limit; });
+  }
+  function isDiffSelectable_(n, floor) {
+    const range = getAllowedDiffRange_(floor);
+    if (n < range.min || n > range.max) return false;
+    return !isDiffAskExhausted_(n);
+  }
+  function recordAskShown_(q) {
+    if (!q || !q.askKey || !askCapApplies_()) return;
+    const lv = Math.max(1, Math.min(10, Math.round(Number(q.L) || 1)));
+    if (!(askLimitForLevel_(lv) > 0)) return;
+    const all = loadAskCounts_();
+    const slot = String(lv);
+    if (!all[slot] || typeof all[slot] !== "object") all[slot] = {};
+    all[slot][q.askKey] = (Number(all[slot][q.askKey]) || 0) + 1;
+    saveAskCounts_(all);
+  }
+
   /* ---------- 問題生成 (英語学習の全形式に対応・Lv帯で解禁) ---------- */
   function makeQFromSpec_(spec, L) {
     const base = {
@@ -1285,8 +1590,11 @@ function haptic(ms=15){
     if (spec.modeKind === "vocab") {
       const vPool = getActiveVocabPool(spec.vocabUnit);
       if (!vPool.length) return null;
+      const vFresh = rowsUnderAskCap_(vPool, L, vocabAskKey_);
+      if (!vFresh.length) return null;
       const romajiQ = isRomajiTypingQuestion_(spec);
-      const w = vPool[ri(vPool.length)];
+      const w = vFresh[ri(vFresh.length)];
+      base.askKey = vocabAskKey_(w);
       const en = String(w.英単語 || "").trim();
       const ja = String(w.日本語 || "").trim();
       const others = shuffle(vPool.filter(function (x) { return x.英単語 !== en; }));
@@ -1436,24 +1744,10 @@ function haptic(ms=15){
     // ---- 表現 ----
     const ePool = getActiveExprPool();
     if (!ePool.length) return null;
-    let q = ePool[ri(ePool.length)];
-    if (spec.format === "qtext_to_en" || spec.format === "qaudio_to_en") {
-      const withQ = ePool.filter(function (x) { return String(x.疑問文 || "").trim(); });
-      if (!withQ.length) return null;
-      q = withQ[ri(withQ.length)];
-    }
-    if (spec.ansType === "initial_typing" || spec.ansType === "initial_voice") {
-      const withI = ePool.filter(function (x) { return String(x.イニシャル || "").trim(); });
-      if (!withI.length) return null;
-      q = withI[ri(withI.length)];
-    }
-    if (spec.ansType === "sheet_fill_typing" || spec.ansType === "sheet_fill_voice") {
-      const withF = ePool.filter(function (x) {
-        return String(x.穴埋め１ || "").trim() || String(x.穴埋め２ || "").trim();
-      });
-      if (!withF.length) return null;
-      q = withF[ri(withF.length)];
-    }
+    const eFresh = exprCandidatesForSpec_(spec, L);
+    if (!eFresh.length) return null;
+    const q = eFresh[ri(eFresh.length)];
+    base.askKey = exprAskKey_(q);
 
     const validAnswers = dungeonExprValidAnswers_(q);
     const qTokens = (q.tokens && q.tokens.length >= 2) ? q.tokens.slice() : tokenizeSentence(q.英文);
@@ -1612,20 +1906,24 @@ function haptic(ms=15){
         const qSansu = makeSansuQ_(fixed, lv);
         if (qSansu) return qSansu;
       }
+      return null;
     }
     if (fixed) {
       for (let attempt = 0; attempt < 6; attempt++) {
         const qFixed = makeQFromSpec_(fixed, lv);
         if (qFixed) return qFixed;
       }
+      if (isDiffAskExhausted_(lv)) return null;
     } else {
       for (let attempt = 0; attempt < 8; attempt++) {
         const spec = dungeonPickCatalog_(lv);
+        if (!spec) break;
         const q = makeQFromSpec_(spec, lv);
         if (q) return q;
       }
+      if (isDiffAskExhausted_(lv)) return null;
     }
-    // 最終フォールバック：単語 日→英 4択
+    // 最終フォールバック：単語 日→英 4択（出題上限に達した問題は除外）
     const fallback = DUNGEON_EN_CATALOG.find(function (e) {
       return e.format === "ja_to_en" && e.ansType === "4choice" && e.modeKind === "vocab";
     }) || DUNGEON_EN_CATALOG[0];
@@ -1680,10 +1978,23 @@ function getAllowedDiffRange_(floor) {
 }
 function clampDiffToFloor_() {
   if (!S) return;
-  const range = getAllowedDiffRange_(S.floor || 1);
-  let d = Math.round(Number(S.diff) || 5);
+  const floor = S.floor || 1;
+  const range = getAllowedDiffRange_(floor);
+  let d = Math.round(Number(S.diff) || range.min);
   if (d < range.min) d = range.min;
   if (d > range.max) d = range.max;
+  if (typeof isDiffSelectable_ === "function" && !isDiffSelectable_(d, floor)) {
+    let found = 0;
+    for (let n = d; n <= range.max; n++) {
+      if (isDiffSelectable_(n, floor)) { found = n; break; }
+    }
+    if (!found) {
+      for (let n = d - 1; n >= range.min; n--) {
+        if (isDiffSelectable_(n, floor)) { found = n; break; }
+      }
+    }
+    if (found) d = found;
+  }
   S.diff = d;
 }
 
@@ -3307,8 +3618,16 @@ let choiceIndex = 0; // 4択クイズの選択肢インデックス (0..3)
 let curDiffRefresh = null; // 現在の難易度再描画コールバック
 
 function changeDiff(delta){
-  const range = getAllowedDiffRange_(S.floor || 1);
-  let nextDiff = Math.max(range.min, Math.min(range.max, S.diff + delta));
+  const floor = S.floor || 1;
+  const range = getAllowedDiffRange_(floor);
+  const step = delta > 0 ? 1 : -1;
+  let nextDiff = S.diff;
+  for (let n = S.diff + step; n >= range.min && n <= range.max; n += step) {
+    if (typeof isDiffSelectable_ !== "function" || isDiffSelectable_(n, floor)) {
+      nextDiff = n;
+      break;
+    }
+  }
   if(nextDiff !== S.diff){
     S.diff = nextDiff;
     se("select");
@@ -3417,18 +3736,24 @@ function diffRow(){
   clampDiffToFloor_();
   const range = getAllowedDiffRange_(S.floor || 1);
   let h='<div class="diff"><span class="dtitle">難易度</span>';
+  let anyUsedUp = false;
   for(let n=1;n<=10;n++){
-    const allowed = n >= range.min && n <= range.max;
+    const floorOk = n >= range.min && n <= range.max;
+    const usedUp = floorOk && typeof isDiffAskExhausted_ === "function" && isDiffAskExhausted_(n);
+    if (usedUp) anyUsedUp = true;
+    const allowed = floorOk && !usedUp;
+    const why = !floorOk ? "（この階では選べません）" : (usedUp ? "（出題回数の上限）" : "");
     h += '<button type="button" class="dchip' + (n === S.diff ? " on" : "") + (allowed ? "" : " locked") +
       '" data-l="' + n + '"' + (allowed ? "" : " disabled") +
-      ' aria-label="難易度' + n + (allowed ? "" : "（この階では選べません）") + '">' + n + '</button>';
+      ' aria-label="難易度' + n + why + '">' + n + '</button>';
   }
   h+='<span class="dnav-hint">◀▶選択 / ▼コマンド</span></div>';
   const lvName = (typeof dungeonLvDisplayName_ === "function") ? dungeonLvDisplayName_(S.diff) : ("Lv " + S.diff);
   const lockNote = range.min > 1
     ? '（この階は難易度 ' + range.min + '〜' + range.max + '）'
     : '';
-  return h+'<p class="dnote">'+lvName+'・正解で効果 '+bonus(S.diff)+'%＋速さ補正（不正解は '+CFG.base+'%）'+lockNote+'</p>';
+  const usedNote = anyUsedUp ? '（出題回数の上限に達した難易度は選べません）' : '';
+  return h+'<p class="dnote">'+lvName+'・正解で効果 '+bonus(S.diff)+'%＋速さ補正（不正解は '+CFG.base+'%）'+lockNote+usedNote+'</p>';
 }
 function bindDiff(refresh){
   const w=winEl(); if(!w) return;
@@ -3723,9 +4048,14 @@ function ask(L, kind, done, name) {
   if (!q) {
     if (root) root.classList.remove("is-quiz");
     if (qp) qp.style.display = "none";
+    if (typeof curDiffRefresh === "function") {
+      curDiffRefresh();
+      return;
+    }
     safeDone({ ok: false, r: 1, L: L, sp: 0 });
     return;
   }
+  recordAskShown_(q);
 
   let h = '<div class="qkind"><span class="qic" aria-hidden="true">' + K[0] + '</span><div><b>' + (name || K[1]) + 'クイズ</b><small>正解で ' + K[2](L) + '</small></div><span class="sec" id="qsec"></span></div>' +
     '<div class="qhead"><span>難易度 ' + L + '・' + (q.fm || dungeonLvDisplayName_(L)) + '</span></div>' +
@@ -7797,6 +8127,7 @@ function renderAdminTowerList() {
           <div style="font-size:11px;color:var(--fg);display:flex;gap:12px;flex-wrap:wrap;">
             <span>最大: ${tower.maxFloor || 100}階</span>
             <span>制限時間: ${Math.round((tower.timeMultiplier || 1.0) * 100)}%</span>
+            <span>出題回数: ${askLimitSummary_(tower)}</span>
             <span>プリセット: ${presetLabel}</span>
             <span>単語: ${vLabel}</span>
             <span>表現: ${eCount}</span>
@@ -7842,6 +8173,7 @@ function openTowerEditModal(towerId) {
   if (vocabOnlyCb) {
     vocabOnlyCb.checked = tower.vocabOnly === true || tower.quizPreset === "jiko_vocab" || tower.quizPreset === "romaji_hepburn" || tower.quizPreset === "sansu_arith";
   }
+  fillAskLimitForm_(tower.askLimits);
 
   // 単元チェックボックス群の生成
   const vContainer = document.getElementById("tower-edit-vocab-units");
@@ -7924,7 +8256,8 @@ if (towerForm) {
       vocabOnly: vocabOnly,
       // 全選択時は [] = 全単元（互換）。0件選択は vocabOnly で表現なしを表現
       vocabUnits: (vSelected.length === 0 || vSelected.length === ALL_VOCAB_UNITS.length) ? [] : vSelected,
-      exprUnits: vocabOnly ? [] : ((eSelected.length === 0 || eSelected.length === ALL_EXPR_UNITS.length) ? [] : eSelected)
+      exprUnits: vocabOnly ? [] : ((eSelected.length === 0 || eSelected.length === ALL_EXPR_UNITS.length) ? [] : eSelected),
+      askLimits: readAskLimitsFromForm_()
     };
     if (prev && prev.id === "tower_self_intro" && quizPreset === "jiko_vocab") {
       newTower.vocabOnly = true;
